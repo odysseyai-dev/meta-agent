@@ -3,12 +3,11 @@
 from typing import Any, Dict, List, Optional
 import os
 
-from langchain.agents import create_agent
-from langchain.chat_models import init_chat_model
 from langchain_core.tools import BaseTool
 
 from langgraph.types import interrupt
 from langgraph.store.base import BaseStore
+from .connectors import build_llm_from_config
 from .utils import deep_merge, extract_input_context, ConfigResolver
 
 class NetworkAgent:
@@ -50,26 +49,19 @@ class NetworkAgent:
             self.fallback_agent = self._build_model(merged_fallback)
 
     def _build_model(self, llm_cfg: Dict[str, Any]) -> Any:
-        provider = llm_cfg.get("provider") or llm_cfg.get("model_provider", "google-genai")
-        model = llm_cfg.get("model", "gemini-3.6-flash")
-        temp = llm_cfg.get("temperature", 0.0)
         system_instruction = self.harness.get("system_instruction") or self.harness.get("system_prompt", "")
+        if self.type not in ("chat", "react"):
+            return None
 
         try:
-            if self.type == "chat":
-                return init_chat_model(
-                    model=model,
-                    model_provider=provider,
-                    temperature=temp
-                )
-            elif self.type == "react":
-                return create_agent(
-                    model=f"{provider}:{model}",
-                    system_prompt=system_instruction,
-                )
+            return build_llm_from_config(
+                llm_cfg,
+                system_instruction=system_instruction,
+                agent_type=self.type,
+                tools=self.tools,
+            )
         except Exception:
             return None
-        return None
 
     def get_agent(self) -> Any:
         return self.agent

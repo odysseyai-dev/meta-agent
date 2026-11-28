@@ -233,12 +233,12 @@ class SelfHealer:
         if not self.healer_model_config:
             return None
         try:
-            from langchain.chat_models import init_chat_model
+            from .connectors import build_llm_from_config
 
-            provider = self.healer_model_config.get("provider") or self.healer_model_config.get("model_provider", "google-genai")
-            model = self.healer_model_config.get("model", "gemini-3.6-pro")
-            temp = self.healer_model_config.get("temperature", 0.1)
-            return init_chat_model(model=model, model_provider=provider, temperature=temp)
+            cfg = dict(self.healer_model_config)
+            cfg.setdefault("model", "gemini-3.6-pro")
+            cfg.setdefault("temperature", 0.1)
+            return build_llm_from_config(cfg)
         except Exception:
             return None
 

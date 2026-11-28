@@ -703,9 +703,12 @@ def ensure_agent_yaml_path(path_str: str) -> Path:
 
 
 def _build_default_llm(provider: str, model: str, temperature: float) -> Any:
-    from langchain.chat_models import init_chat_model
+    from .connectors import get_connector
 
-    return init_chat_model(model=model, model_provider=provider, temperature=temperature)
+    return get_connector(provider, model=model).build_chat_model(
+        model=model,
+        temperature=temperature,
+    )
 
 
 def generate_agent_yaml(
@@ -770,7 +773,11 @@ def main(argv: Optional[List[str]] = None, *, llm: Any = None) -> Path:
         default=None,
         help="Comma-separated capabilities (e.g. swarm,human_in_the_loop,self_healing,optimization)",
     )
-    parser.add_argument("--provider", default="google-genai", help="LLM provider (default: google-genai)")
+    parser.add_argument(
+        "--provider",
+        default="google-genai",
+        help="LLM provider: google-genai (gemini), openai, or anthropic (claude) (default: google-genai)",
+    )
     parser.add_argument("--model", default="gemini-3.6-flash", help="LLM model (default: gemini-3.6-flash)")
     parser.add_argument("--temperature", type=float, default=0.2, help="Sampling temperature (default: 0.2)")
     parser.add_argument(

@@ -19,6 +19,37 @@ dependencies = [
     "pyyaml>=6.0",
 ]
 
+[project.optional-dependencies]
+openai = ["langchain-openai>=0.3"]
+anthropic = ["langchain-anthropic>=0.3"]
+claude = ["langchain-anthropic>=0.3"]
+groq = ["langchain-groq>=0.2"]
+deepseek = ["langchain-deepseek>=0.1"]
+xai = ["langchain-xai>=0.2"]
+mistral = ["langchain-mistralai>=0.2"]
+cohere = ["langchain-cohere>=0.3"]
+ollama = ["langchain-ollama>=0.2"]
+openrouter = ["langchain-openrouter>=0.1"]
+together = ["langchain-together>=0.2"]
+fireworks = ["langchain-fireworks>=0.2"]
+perplexity = ["langchain-perplexity>=0.1"]
+aws = ["langchain-aws>=0.2"]
+all = [
+    "langchain-openai>=0.3",
+    "langchain-anthropic>=0.3",
+    "langchain-groq>=0.2",
+    "langchain-deepseek>=0.1",
+    "langchain-xai>=0.2",
+    "langchain-mistralai>=0.2",
+    "langchain-cohere>=0.3",
+    "langchain-ollama>=0.2",
+    "langchain-openrouter>=0.1",
+    "langchain-together>=0.2",
+    "langchain-fireworks>=0.2",
+    "langchain-perplexity>=0.1",
+    "langchain-aws>=0.2",
+]
+
 [project.scripts]
 meta-agent = "meta_agent_madcoderme.compiler:main"
 meta-agent-build = "meta_agent_madcoderme.builder:main"

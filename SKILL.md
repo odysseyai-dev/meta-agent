@@ -67,7 +67,7 @@ Top-level keys: `schema_version`, `name`, `description`, `entry_node`, `modules`
 - **tools**: `impl` (dotted path or name from `modules.tools`), `description`, `input_schema` (a BaseModel name or inline dict), optional `rate_limit`, `auth: { type, env }`, `retry`.
 - **agents**: `type: chat` (default) or `react`; `tools`; `input` (local key -> `state.<field>`); `output` (`state.<field>`); `harness`; `retry`; `optimization`.
 - **harness_defaults**: deep-merged under every agent's `harness`, so agents override only what differs (e.g. just `llm_config: { temperature: 0.0 }`).
-- **harness keys**: `system_instruction`, `llm_config`, `fallback_llm_config`, `input_template` (Jinja2 with `state` and `input`), `input_transformer`, `output_validation`, `context_policy` (`pre_filters`, `few_shot`, `window_management`).
+- **harness keys**: `system_instruction`, `llm_config` (`provider`: `google-genai`/`gemini`, `openai`, `anthropic`/`claude`, `groq`, `deepseek`, `xai`, `mistralai`, `cohere`, `ollama`, `openrouter`, `together`, `fireworks`, `perplexity`, `bedrock`, `azure_openai`; plus `model`, `temperature`, `api_key_env`, `base_url`, `max_tokens`, `timeout`, `max_retries`, `model_kwargs`), `fallback_llm_config`, `input_template` (Jinja2 with `state` and `input`), `input_transformer`, `output_validation`, `context_policy` (`pre_filters`, `few_shot`, `window_management`). No model lists are hardcoded—use `list_models(provider)` to query remote provider APIs.
 
 ### Node types
 
@@ -121,27 +121,26 @@ Auth: a tool's `auth.env` is read from the environment and injected as `api_key`
 ## Running programmatically
 
 ```python
-import yaml
-from langgraph.types import Command
-from meta_agent_madcoderme import create_states, create_tools, create_agents, create_memory, create_graph
+from meta_agent_madcoderme import compile, list_models
 
-cfg = yaml.safe_load(open("network.agent.yaml", encoding="utf-8"))
-modules, runtime = cfg.get("modules", {}), cfg.get("runtime", {})
-state = create_states(cfg.get("state", {}), modules_config=modules)
-tools = create_tools(cfg.get("tools", {}), modules_config=modules)
-agents = create_agents(cfg.get("agents", {}), tools, harness_defaults=cfg.get("harness_defaults", {}))
-checkpointer, store = create_memory(runtime.get("memory"))
-wf = create_graph(network_state=state, agent_list=agents, network_nodes=cfg.get("nodes", []),
-                  memory_config=runtime.get("memory"), tools=tools, entry_node=cfg.get("entry_node"),
-                  runtime_config=runtime, evaluator_config=cfg.get("evaluators", {}), modules_config=modules)
-app = wf.compile(checkpointer=checkpointer, store=store)
+# Optional: discover available models from a provider's remote API
+models = list_models("openai")
 
-cfg_run = {"configurable": {"thread_id": "session-1"}}
-init = {k: [] if k == "messages" else None for k in state.__annotations__}
-result = app.invoke(init, cfg_run)
-while "__interrupt__" in result:                       # human-in-the-loop
-    info = result["__interrupt__"][0].value
-    result = app.invoke(Command(resume=input(f"{info.get('prompt')}: ")), config=cfg_run)
+# Compile from a .agent.yaml path, YAML string, or config dict
+compiled = compile("network.agent.yaml")
+
+# Run with dynamic inputs, thread_id, interrupt callback, and optional output_keys
+result = compiled.run(
+    {"question": "What is SPHEREx?"},
+    thread_id="session-1",
+    on_interrupt=lambda info: input(f"{info.get('prompt')}: "),
+    output_keys=["question", "answer"],
+)
+
+# Or pause/resume manually, stream, or access compiled.graph directly
+paused = compiled.run(thread_id="session-2")
+if "__interrupt__" in paused:
+    resumed = compiled.resume("user reply", thread_id="session-2")
 ```
 
 ## Debugging checklist

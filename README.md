@@ -53,6 +53,10 @@ pip install py-meta-agent
 
 ```bash
 pip install py-meta-agent
+# With optional LLM provider integrations (OpenAI, Claude, Groq, Ollama, etc.):
+pip install "py-meta-agent[openai,anthropic]"
+# Or install all supported provider integrations:
+pip install "py-meta-agent[all]"
 ```
 
 Or install from source for development:
@@ -71,7 +75,7 @@ Configure credentials:
 cp .env.example .env
 ```
 
-Set `GEMINI_API_KEY` in `.env` (or the credentials for whichever LLM provider you configure). Tools that declare `auth.env` (for example `JOB_API_KEY` or `APPLICATION_API_KEY`) read their keys from the environment as well.
+Set `GEMINI_API_KEY` (and/or `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GROQ_API_KEY`, etc. for whichever LLM provider you configure) in `.env`. Tools that declare `auth.env` (for example `JOB_API_KEY` or `APPLICATION_API_KEY`) read their keys from the environment as well.
 
 **Runtime dependencies:** `langgraph>=1.0`, `langchain>=1.0`, `langchain-core>=1.0`, `langchain-google-genai>=4.0`, `pydantic>=2.0`, `pyyaml>=6.0`, `jinja2>=3.1`.
 
@@ -190,64 +194,42 @@ The compiler:
 
 ## Programmatic Usage
 
+Use `compile()` to compile an `.agent.yaml` file path, a raw YAML string, or a parsed `dict` into a `CompiledAgentGraph`, then provide dynamic inputs and retrieve outputs synchronously, asynchronously, or via streaming:
+
 ```python
-import yaml
-from langgraph.types import Command
+from meta_agent_madcoderme import compile
 
-from meta_agent_madcoderme import (
-    create_states,
-    create_tools,
-    create_agents,
-    create_memory,
-    create_graph,
+# 1. Compile from a file path, YAML string, or dict
+compiled = compile(
+    "path/to/network.agent.yaml",
+    # Optional overrides: checkpointer=..., store=..., module_paths=[...], compile_kwargs={...}
 )
 
-with open("path/to/network.agent.yaml", "r", encoding="utf-8") as f:
-    cfg = yaml.safe_load(f)
-
-modules = cfg.get("modules", {})
-runtime_cfg = cfg.get("runtime", {})
-memory_cfg = runtime_cfg.get("memory")
-
-# 1. Build typed state, tools, agents, and memory backends
-network_state = create_states(cfg.get("state", {}), modules_config=modules)
-tools = create_tools(cfg.get("tools", {}), modules_config=modules)
-agents = create_agents(
-    cfg.get("agents", {}),
-    tools,
-    harness_defaults=cfg.get("harness_defaults", {}),
+# 2. Run with dynamic inputs, thread isolation, interrupt handler, and filtered output keys
+result = compiled.run(
+    {"resume_file": "/path/to/resume.txt"},
+    thread_id="session-1",
+    on_interrupt=lambda info: input(f"{info.get('prompt')}: "),
+    output_keys=["parsed_resume", "job_analysis"],
 )
-checkpointer, store = create_memory(memory_cfg)
 
-# 2. Compile the LangGraph StateGraph
-workflow = create_graph(
-    network_state=network_state,
-    agent_list=agents,
-    network_nodes=cfg.get("nodes", []),
-    memory_config=memory_cfg,
-    tools=tools,
-    entry_node=cfg.get("entry_node"),
-    runtime_config=runtime_cfg,
-    evaluator_config=cfg.get("evaluators", {}),
-    modules_config=modules,
+# 3. Or pause on __interrupt__ and resume later (e.g. in a web API / async job)
+paused = compiled.run(question="What is SPHEREx?", thread_id="api-1")
+if "__interrupt__" in paused:
+    resumed = compiled.resume("Use concise bullets", thread_id="api-1")
+
+# 4. Stream updates or use async variants (arun / aresume / astream)
+for chunk in compiled.stream({"question": "What is SPHEREx?"}, thread_id="stream-1"):
+    print(chunk)
+
+# 5. Or access the underlying LangGraph CompiledStateGraph directly
+raw_out = compiled.graph.invoke(
+    compiled.build_input(question="Hello"),
+    compiled.build_config(thread_id="direct-1"),
 )
-compiled = workflow.compile(checkpointer=checkpointer, store=store)
+```
 
-# 3. Invoke with initial state and a thread config
-run_config = {"configurable": {"thread_id": "session-1"}}
-initial_state = {
-    k: [] if k == "messages" else None
-    for k in network_state.__annotations__.keys()
-}
-initial_state["resume_file"] = "/path/to/resume.txt"
-
-result = compiled.invoke(initial_state, run_config)
-
-# 4. Handle human-in-the-loop interrupts
-while "__interrupt__" in result:
-    prompt_info = result["__interrupt__"][0].value
-    user_reply = input(f"{prompt_info.get('prompt')}: ")
-    result = compiled.invoke(Command(resume=user_reply), config=run_config)
+For custom pre-compile wiring (modifying state, tools, or agents before compiling), you can still compose `create_states`, `create_tools`, `create_agents`, `create_memory`, and `create_graph` directly.
 ```
 
 When `runtime.self_healing.enabled` is `true`, the compiled workflow also exposes `workflow.__graph_registry__` (a `GraphRegistry`) and `workflow.__self_healer__` (a `SelfHealer`).
@@ -381,6 +363,41 @@ harness_defaults:
     window_management:
       max_tokens: 8192
       overflow_strategy: summarize_oldest   # summarize_oldest | drop_oldest | truncate | sliding_window
+```
+
+### LLM Providers & Connectors
+
+`llm_config` and `fallback_llm_config` support multiple providers via the unified connectors API (`meta_agent_madcoderme.connectors`). No model lists are hardcoded—available models are discovered dynamically from each provider's remote API via `list_models()`.
+
+Supported `provider` values (and aliases):
+
+- `google-genai` (`gemini`, `google`, `google_genai`) — `langchain-google-genai`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`
+- `openai` (`gpt`) — `langchain-openai`, `OPENAI_API_KEY`, optional `OPENAI_BASE_URL`
+- `anthropic` (`claude`) — `langchain-anthropic`, `ANTHROPIC_API_KEY`
+- `groq` — `langchain-groq`, `GROQ_API_KEY`
+- `deepseek` — `langchain-deepseek`, `DEEPSEEK_API_KEY`
+- `xai` (`grok`) — `langchain-xai`, `XAI_API_KEY`
+- `mistralai` (`mistral`) — `langchain-mistralai`, `MISTRAL_API_KEY`
+- `cohere` — `langchain-cohere`, `COHERE_API_KEY` / `CO_API_KEY`
+- `ollama` — `langchain-ollama`, `OLLAMA_HOST` (local/remote server)
+- `openrouter` — `langchain-openrouter`, `OPENROUTER_API_KEY`
+- `together` — `langchain-together`, `TOGETHER_API_KEY`
+- `fireworks` — `langchain-fireworks`, `FIREWORKS_API_KEY`
+- `perplexity` (`pplx`) — `langchain-perplexity`, `PPLX_API_KEY`
+- `bedrock` — `langchain-aws`, `AWS_ACCESS_KEY_ID`
+- `azure_openai` (`azure`) — `langchain-openai`, `AZURE_OPENAI_API_KEY`
+
+`llm_config` also accepts `api_key_env`, `base_url`, `max_tokens`, `timeout`, `max_retries`, and `model_kwargs`.
+
+```python
+from meta_agent_madcoderme import get_connector, list_models, register_connector
+
+# Query remote provider APIs for available models
+openai_models = list_models("openai")
+claude_models = get_connector("claude").list_models()
+
+# Build a chat model or ReAct agent directly
+llm = get_connector("anthropic").build_chat_model("claude-sonnet-4-6", temperature=0.2)
 ```
 
 ### `state`
@@ -587,6 +604,8 @@ Strings in `when`, `trigger_when`, `gate_conditions`, `iterator.filter`, `review
 
 | Module | Exports |
 | :--- | :--- |
+| `compiler` | `compile(source, ...)`, `load_agent_config(source)`, `CompiledAgentGraph` |
+| `connectors` | `get_connector`, `list_models`, `list_supported_providers`, `register_connector`, `build_llm_from_config`, `GeminiConnector`, `OpenAIConnector`, `ClaudeConnector`, `GroqConnector`, `DeepSeekConnector`, `XAIConnector`, `MistralConnector`, `CohereConnector`, `OllamaConnector`, `OpenRouterConnector`, `TogetherConnector`, `FireworksConnector`, `PerplexityConnector`, `BedrockConnector`, `AzureOpenAIConnector` |
 | `builder` | `generate_agent_yaml(spec, ...)`, `generate_companion_modules(yaml_text, spec)`, `validate_agent_yaml(yaml_text)`, `ensure_agent_yaml_path(path_str)`, `main()` |
 | `resilience` | `retry_call`, `TokenBucketRateLimiter`, `GraphRegistry`, `GraphVersion`, `apply_graph_patch`, `SelfHealer` |
 | `optimization` | `HarnessRegistry`, `Window`, `optimize`, `apply_optimization`, `validate_optimization`, `target_met`, `STRATEGIES` |
@@ -600,7 +619,8 @@ Strings in `when`, `trigger_when`, `gate_conditions`, `iterator.filter`, `review
 meta-agent/
 ├── src/meta_agent_madcoderme/
 │   ├── __init__.py      # Public exports and __version__
-│   ├── compiler.py      # CLI compiler and end-to-end .agent.yaml runner
+│   ├── compiler.py      # Programmatic compile() / CompiledAgentGraph & CLI runner
+│   ├── connectors.py    # Multi-provider LLM connectors & remote model discovery
 │   ├── builder.py       # LLM-powered generator for .agent.yaml and companion modules
 │   ├── graph.py         # StateGraph builder, node executors, swarm fan-out, routing, error/healer/eval wrappers
 │   ├── state.py         # TypedDict state builder, built-in reducers, scope metadata
