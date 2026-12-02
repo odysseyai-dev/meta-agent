@@ -13,7 +13,11 @@ pip install py-meta-agent
 
 ---
 
+## Meta Agent in action
+
 ![Demo](./demo.gif)
+
+Browse more examples under `examples/`
 
 ## Table of Contents
 
