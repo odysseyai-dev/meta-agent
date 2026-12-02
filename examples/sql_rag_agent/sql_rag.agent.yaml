@@ -1,0 +1,165 @@
+# =============================================================================
+# Hybrid SQL + RAG Enterprise Assistant
+# Demonstrates:
+#   - Intent routing with conditional + parallel fan-out ([sql_analyst, rag_researcher])
+#   - ReAct agents with read-only SQLite tools and knowledge-base retrieval
+#   - Context pre-filtering (strip_keys) to redact internal_notes before synthesis
+#   - Typed state & structured citations
+# =============================================================================
+schema_version: "1.0"
+name: Hybrid SQL + RAG Assistant
+description: Routes analytical questions to SQL, policy questions to RAG, or fans out to both and synthesizes a cited answer.
+entry_node: ask_question
+
+modules:
+  data_models: data_models
+  tools: tool_defs
+  evaluators: evaluators
+
+runtime:
+  concurrency:
+    max_parallel_nodes: 4
+  resilience:
+    default_retry:
+      max_attempts: 2
+      backoff: exponential
+      initial_delay_s: 1
+      retry_on: [timeout, rate_limit, transient_error, schema_violation]
+    default_timeout_s: 45
+
+harness_defaults:
+  llm_config:
+    provider: google-genai
+    model: gemini-3.8-flash
+    temperature: 0.1
+  output_validation:
+    enforce_schema: true
+    on_invalid: retry
+
+state:
+  question:     { type: text }
+  route:        { type: QueryRoute }
+  sql_result:   { type: SqlResult }
+  rag_result:   { type: RagResult }
+  final_answer: { type: CitedAnswer }
+
+tools:
+  inspect_schema:
+    impl: tools.inspect_schema
+    description: Inspects tables and columns in the analytics SQLite database.
+    input_schema: SchemaInspectInput
+
+  execute_readonly_sql:
+    impl: tools.execute_readonly_sql
+    description: Executes a read-only SELECT query against the analytics database.
+    input_schema: SqlQueryInput
+
+  search_knowledge_base:
+    impl: tools.search_knowledge_base
+    description: Searches internal SLA policies, escalation runbooks, and playbooks.
+    input_schema: RagSearchInput
+
+evaluators:
+  grounding_eval:
+    impl: evaluators.grounding_eval
+
+agents:
+  router_agent:
+    description: Classifies whether a question needs SQL analytics, policy RAG, or both.
+    input:
+      question: state.question
+    output: state.route
+    harness:
+      system_instruction: |
+        Classify the user's question into one mode:
+        - sql_only: metrics, counts, ARR, ticket statuses, or account data.
+        - rag_only: SLA rules, escalation policies, or renewal playbooks.
+        - hybrid: needs both database facts and policy/runbook interpretation.
+        - unclear: insufficient detail to answer.
+      input_template: |
+        User question: {{ input.question }}
+
+  sql_agent:
+    type: react
+    description: Inspects schema and runs read-only SQL queries to answer quantitative questions.
+    tools: [inspect_schema, execute_readonly_sql]
+    input:
+      question: state.question
+      route: state.route
+    output: state.sql_result
+    harness:
+      system_instruction: |
+        Always inspect_schema first if you are unsure of column names.
+        Run only read-only SELECT queries via execute_readonly_sql and summarize the rows.
+      input_template: |
+        Question: {{ input.question }}
+        SQL intent: {{ input.route.rewritten_sql_intent or input.question }}
+
+  rag_agent:
+    type: react
+    description: Searches policy and runbook documents for qualitative rules and procedures.
+    tools: [search_knowledge_base]
+    input:
+      question: state.question
+      route: state.route
+    output: state.rag_result
+    harness:
+      system_instruction: |
+        Search the knowledge base for relevant policies and runbooks.
+        Return the retrieved chunks and a concise summary grounded strictly in them.
+      input_template: |
+        Question: {{ input.question }}
+        RAG intent: {{ input.route.rewritten_rag_intent or input.question }}
+      context_policy:
+        pre_filters:
+          - strip_keys: [internal_notes]
+
+  synthesizer_agent:
+    description: Combines SQL query results and retrieved policy chunks into a cited answer.
+    input:
+      question: state.question
+      sql_result: state.sql_result
+      rag_result: state.rag_result
+    output: state.final_answer
+    harness:
+      system_instruction: |
+        Synthesize a clear, accurate answer using only the provided SQL results and RAG chunks.
+        Cite SQL queries in sql_citations and document IDs/titles in doc_citations.
+      input_template: |
+        Question: {{ input.question }}
+        SQL Result: {{ input.sql_result }}
+        RAG Result: {{ input.rag_result }}
+
+nodes:
+  - id: ask_question
+    type: human_in_the_loop
+    input_type: text
+    input_state: question
+    routing:
+      - { when: "state.question != null", to: route_query }
+      - default: end
+
+  - id: route_query
+    agent: router_agent
+    routing:
+      - { when: "state.route.mode == 'hybrid'", to: [sql_analyst, rag_researcher] }
+      - { when: "state.route.mode == 'sql_only'", to: sql_analyst }
+      - { when: "state.route.mode == 'rag_only'", to: rag_researcher }
+      - default: end
+
+  - id: sql_analyst
+    agent: sql_agent
+    routing:
+      - { when: "state.sql_result != null", to: synthesize }
+      - default: end
+
+  - id: rag_researcher
+    agent: rag_agent
+    routing:
+      - { when: "state.rag_result != null", to: synthesize }
+      - default: end
+
+  - id: synthesize
+    agent: synthesizer_agent
+    routing:
+      - { when: "true", to: end }

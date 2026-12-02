@@ -1,0 +1,148 @@
+# =============================================================================
+# Research Literature Review & Gap Finding Network
+# Demonstrates:
+#   - Swarm parallel extraction across retrieved papers (scope: worker)
+#   - Cross-paper synthesis into themes, contradictions, and research gaps
+#   - Self-improving optimization guardrails + per-agent optimization policy
+# =============================================================================
+schema_version: "1.0"
+name: Literature Review & Gap Finder
+description: Searches academic literature, extracts structured methods/limitations in parallel, and synthesizes evidence-backed research gaps.
+entry_node: intake_topic
+
+modules:
+  data_models: data_models
+  tools: tool_defs
+  evaluators: evaluators
+
+runtime:
+  concurrency:
+    max_parallel_nodes: 6
+    max_parallel_llm_calls: 6
+  self_improving:
+    enabled: true
+    guardrails:
+      require_versioning: true
+      auto_rollback_on_regression: true
+      regression_tolerance: 0.05
+      max_mutation_depth: 2
+      human_approval_for: [system_instruction]
+      min_samples_before_mutation: 10
+
+harness_defaults:
+  llm_config:
+    provider: google-genai
+    model: gemini-3.8-flash
+    temperature: 0.2
+  output_validation:
+    enforce_schema: true
+    on_invalid: retry
+
+state:
+  research_question:  { type: text }
+  papers:             { type: "array[PaperRecord]",     reducer: dedupe_by_id }
+  extractions:        { type: "array[PaperExtraction]", reducer: append }
+  gap_report:         { type: GapReport }
+  # Worker-scoped fields for swarm extraction
+  current_paper:      { type: PaperRecord,     scope: worker }
+  current_extraction: { type: PaperExtraction, scope: worker }
+
+tools:
+  search_literature:
+    impl: tools.search_literature
+    description: Searches academic preprints and conference papers by topic.
+    input_schema: LitSearchInput
+
+  fetch_paper_details:
+    impl: tools.fetch_paper_details
+    description: Fetches extended methodology and limitations notes for a paper ID.
+    input_schema: FetchFullTextInput
+
+evaluators:
+  gap_quality_eval:
+    impl: evaluators.gap_quality_eval
+
+agents:
+  literature_search_agent:
+    type: react
+    description: Finds relevant papers for the user's research question.
+    tools: [search_literature]
+    input:
+      question: state.research_question
+    output: state.papers
+    harness:
+      llm_config: { temperature: 0.0 }
+      system_instruction: "Search academic literature using search_literature and return the candidate papers."
+      input_template: |
+        Research question: {{ input.question }}
+
+  paper_extractor_agent:
+    type: react
+    description: Extracts methodology, key findings, limitations, and relevance from one paper.
+    tools: [fetch_paper_details]
+    input:
+      question: state.research_question
+      paper: state.current_paper
+    output: state.current_extraction
+    harness:
+      system_instruction: |
+        Call fetch_paper_details for the paper ID to inspect methods and limitations.
+        Score relevance to the research question from 0 to 100.
+      input_template: |
+        Research question: {{ input.question }}
+        Paper: {{ input.paper }}
+
+  gap_synthesis_agent:
+    description: Synthesizes extracted papers into themes, contradictions, and concrete research gaps.
+    input:
+      question: state.research_question
+      extractions: state.extractions
+    output: state.gap_report
+    optimization:
+      evaluator: gap_quality_eval
+      metrics:
+        gap_grounding_rate: { target: ">= 0.90" }
+      on_underperformance:
+        action: mutate_context
+        strategies: [cot_prompt_injection, few_shot_refresh]
+    harness:
+      system_instruction: |
+        Synthesize the extracted papers into common themes, contradictions, and concrete research gaps.
+        Every ResearchGap must cite supporting paper IDs in evidence_paper_ids and propose a testable hypothesis.
+      input_template: |
+        Research question: {{ input.question }}
+        Paper extractions: {{ input.extractions }}
+
+nodes:
+  - id: intake_topic
+    type: human_in_the_loop
+    input_type: text
+    input_state: research_question
+    routing:
+      - { when: "state.research_question != null", to: search_papers }
+      - default: end
+
+  - id: search_papers
+    agent: literature_search_agent
+    routing:
+      - { when: "len(state.papers) > 0", to: extract_papers }
+      - default: end
+
+  - id: extract_papers
+    type: swarm
+    agent: paper_extractor_agent
+    iterator:
+      loop_over: state.papers
+      yield_to: state.current_paper
+    collect:
+      from: state.current_extraction
+      to: state.extractions
+      reducer: append
+    routing:
+      - { when: "len(state.extractions) > 0", to: synthesize_gaps }
+      - default: end
+
+  - id: synthesize_gaps
+    agent: gap_synthesis_agent
+    routing:
+      - { when: "true", to: end }

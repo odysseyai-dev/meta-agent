@@ -13,6 +13,8 @@ pip install py-meta-agent
 
 ---
 
+![Demo](./demo.gif)
+
 ## Table of Contents
 
 - [Features](#features)

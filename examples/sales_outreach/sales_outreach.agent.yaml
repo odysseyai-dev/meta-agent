@@ -1,0 +1,177 @@
+# =============================================================================
+# Sales Outreach & Personalization Network
+# Demonstrates:
+#   - Swarm map-reduce over leads with scope: worker fields
+#   - Context pre-filtering (strip_keys) for internal CRM notes
+#   - Human-in-the-loop review gate (pre_filter: item.fit_score >= 70)
+#   - Consumer sequential dispatch with retry: { max_attempts: 1 } and dry_run
+#   - Self-healing fallback on unhandled errors
+# =============================================================================
+schema_version: "1.0"
+name: Sales Outreach & Personalization
+description: Discovers leads, researches accounts in parallel, drafts personalized emails, gates sending on human approval, and dispatches safely.
+entry_node: intake_campaign
+
+modules:
+  data_models: data_models
+  tools: tool_defs
+  hooks: hooks
+
+runtime:
+  concurrency:
+    max_parallel_nodes: 8
+    max_parallel_llm_calls: 8
+  resilience:
+    default_retry:
+      max_attempts: 2
+      backoff: exponential
+      initial_delay_s: 1
+      retry_on: [timeout, rate_limit, transient_error, schema_violation]
+    default_timeout_s: 60
+    on_unhandled_error: route_to_healer
+  self_healing:
+    enabled: true
+    healer_model:
+      provider: google-genai
+      model: gemini-3.8-flash
+      temperature: 0.1
+      system_instruction: "Inspect the trace and error, then output a minimal JSON graph patch to recover."
+    strategies: [retry, fallback_model, escalate_to_human]
+    max_heal_attempts_per_node: 1
+
+harness_defaults:
+  llm_config:
+    provider: google-genai
+    model: gemini-2.5-flash
+    temperature: 0.3
+  output_validation:
+    enforce_schema: true
+    on_invalid: retry
+
+state:
+  campaign_brief:         { type: text }
+  leads:                  { type: "array[LeadProfile]",   reducer: dedupe_by_id }
+  outreach_drafts:        { type: "array[OutreachDraft]", reducer: append }
+  approved_drafts:        { type: "array[OutreachDraft]", reducer: append }
+  sent_receipts:          { type: "array[SentReceipt]",   reducer: append_non_empty }
+  # Worker-scoped fields for swarm & consumer loops
+  current_lead:           { type: LeadProfile,   scope: worker }
+  current_draft:          { type: OutreachDraft, scope: worker }
+  current_approved_draft: { type: OutreachDraft, scope: worker }
+
+tools:
+  fetch_crm_leads:
+    impl: tools.fetch_crm_leads
+    description: Fetches target leads from the CRM matching the campaign brief.
+    input_schema: FetchLeadsInput
+
+  enrich_company_news:
+    impl: tools.enrich_company_news
+    description: Fetches recent news, hiring signals, and tech stack for a company.
+    input_schema: CompanyEnrichInput
+    rate_limit: { calls: 20, per_seconds: 60 }
+
+  send_email_outreach:
+    impl: tools.send_email_outreach
+    description: Sends an outreach email (dry_run=True by default).
+    input_schema: SendOutreachInput
+    auth: { type: api_key, env: OUTREACH_API_KEY }
+
+agents:
+  lead_finder_agent:
+    type: react
+    description: Pulls candidate leads from CRM for the given campaign brief.
+    tools: [fetch_crm_leads]
+    input:
+      brief: state.campaign_brief
+    output: state.leads
+    harness:
+      llm_config: { temperature: 0.0 }
+      system_instruction: "Use fetch_crm_leads to retrieve relevant leads for the campaign brief."
+      input_template: |
+        Campaign brief: {{ input.brief }}
+
+  prospect_drafter_agent:
+    type: react
+    description: Researches a single prospect and drafts a personalized email with an ICP fit score.
+    tools: [enrich_company_news]
+    input:
+      brief: state.campaign_brief
+      lead: state.current_lead
+    output: state.current_draft
+    harness:
+      system_instruction: |
+        Call enrich_company_news for the lead's company and domain.
+        Score ICP fit from 0 to 100 based on the campaign brief and signals.
+        Draft a concise, personalized email referencing concrete hooks (never generic fluff).
+      input_template: |
+        Campaign brief: {{ input.brief }}
+        Lead: {{ input.lead }}
+      context_policy:
+        pre_filters:
+          - strip_keys: [internal_crm_notes]
+
+  outreach_sender_agent:
+    type: react
+    description: Dispatches an approved outreach draft via send_email_outreach.
+    tools: [send_email_outreach]
+    retry:
+      max_attempts: 1
+    input:
+      draft: state.current_approved_draft
+    output: state.sent_receipts
+    harness:
+      llm_config: { temperature: 0.0 }
+      system_instruction: |
+        Call send_email_outreach for the approved draft. Keep dry_run=true unless explicitly instructed otherwise.
+      input_template: |
+        Approved draft: {{ input.draft }}
+
+nodes:
+  - id: intake_campaign
+    type: human_in_the_loop
+    input_type: text
+    input_state: campaign_brief
+    routing:
+      - { when: "state.campaign_brief != null", to: discover_leads }
+      - default: end
+
+  - id: discover_leads
+    agent: lead_finder_agent
+    routing:
+      - { when: "len(state.leads) > 0", to: research_and_draft }
+      - default: end
+
+  - id: research_and_draft
+    type: swarm
+    agent: prospect_drafter_agent
+    iterator:
+      loop_over: state.leads
+      yield_to: state.current_lead
+    collect:
+      from: state.current_draft
+      to: state.outreach_drafts
+      reducer: append
+    routing:
+      - { when: "len(state.outreach_drafts) > 0", to: review_outreach }
+      - default: end
+
+  - id: review_outreach
+    type: human_in_the_loop
+    review:
+      source: state.outreach_drafts
+      pre_filter: "item.fit_score >= 70"
+      select_to: state.approved_drafts
+    auto_approve_if: "false"
+    routing:
+      - { when: "len(state.approved_drafts) > 0", to: dispatch_outreach }
+      - default: end
+
+  - id: dispatch_outreach
+    type: consumer
+    agent: outreach_sender_agent
+    iterator:
+      loop_over: state.approved_drafts
+      yield_to: state.current_approved_draft
+    routing:
+      - { when: "true", to: end }
