@@ -11,6 +11,8 @@ Meta Agent turns a declarative `*.agent.yaml` specification into an executable [
 pip install py-meta-agent
 ```
 
+Release Blog Post: [Introducing Meta-Agent](https://odysseyai.dev/blog/introducing-meta-agent-production-grade-agent-networks-defined-in-yaml)
+
 ---
 
 ## Meta Agent in action
